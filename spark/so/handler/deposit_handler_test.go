@@ -851,6 +851,104 @@ func TestGenerateDepositAddressBlocksUnusedAddress(t *testing.T) {
 	})
 }
 
+// A prepared tree address (the row PrepareTreeAddress writes for each node of a prepared tree,
+// which the split flow then uses for the tree node itself) never gains a tree. It must not
+// count toward the unused-address quota, or the operator's own splitting blocks the user from
+// minting a deposit address. See keyshareBacksNoTreeNode.
+func TestGenerateDepositAddressIgnoresPreparedTreeAddresses(t *testing.T) {
+	config := &so.Config{
+		SupportedNetworks: []btcnetwork.Network{
+			btcnetwork.Regtest,
+			btcnetwork.Mainnet,
+		},
+		SigningOperatorMap:         map[string]*so.SigningOperator{},
+		FrostGRPCConnectionFactory: &sparktesting.TestGRPCConnectionFactory{},
+	}
+
+	handler := NewDepositHandler(config)
+
+	ctx, _ := db.NewTestSQLiteContext(t)
+	rng := rand.NewChaCha8([32]byte{11})
+	tx, err := ent.GetDbFromContext(ctx)
+	require.NoError(t, err)
+
+	identityPubKey := keys.MustGeneratePrivateKeyFromRand(rng).Public()
+	signingPubKey := keys.MustGeneratePrivateKeyFromRand(rng).Public()
+
+	// DefaultMaxUnusedDepositAddresses deposit addresses whose keyshare already backs a tree node.
+	for range DefaultMaxUnusedDepositAddresses {
+		secretShare := keys.MustGeneratePrivateKeyFromRand(rng)
+		keyshare, err := tx.SigningKeyshare.Create().
+			SetStatus(st.KeyshareStatusInUse).
+			SetSecretShare(secretShare).
+			SetPublicShares(map[string]keys.Public{"test": secretShare.Public()}).
+			SetPublicKey(secretShare.Public()).
+			SetMinSigners(2).
+			SetCoordinatorIndex(0).
+			Save(ctx)
+		require.NoError(t, err)
+
+		depositAddress, err := tx.DepositAddress.Create().
+			SetAddress(fmt.Sprintf("bcrt1p_prepared_tree_address_%d", keyshare.ID)).
+			SetOwnerIdentityPubkey(identityPubKey).
+			SetOwnerSigningPubkey(signingPubKey).
+			SetSigningKeyshare(keyshare).
+			SetNetwork(btcnetwork.Regtest).
+			SetIsStatic(false).
+			Save(ctx)
+		require.NoError(t, err)
+
+		tree, err := tx.Tree.Create().
+			SetOwnerIdentityPubkey(identityPubKey).
+			SetNetwork(btcnetwork.Regtest).
+			SetStatus(st.TreeStatusAvailable).
+			SetBaseTxid(st.NewRandomTxIDForTesting(t)).
+			SetVout(0).
+			Save(ctx)
+		require.NoError(t, err)
+
+		_, err = tx.TreeNode.Create().
+			SetTree(tree).
+			SetNetwork(btcnetwork.Regtest).
+			SetStatus(st.TreeNodeStatusAvailable).
+			SetOwnerIdentityPubkey(identityPubKey).
+			SetOwnerSigningPubkey(signingPubKey).
+			SetValue(1000).
+			SetVerifyingPubkey(keyshare.PublicKey.Add(signingPubKey)).
+			SetSigningKeyshare(keyshare).
+			SetRawTx(createOldBitcoinTxBytes(t, keyshare.PublicKey.Add(signingPubKey))).
+			SetVout(0).
+			Save(ctx)
+		require.NoError(t, err)
+
+		// The prepared row is not the tree's deposit address: it stays without a tree edge.
+		_, err = depositAddress.QueryTree().Only(ctx)
+		require.True(t, ent.IsNotFound(err), "prepared row must not carry a tree")
+	}
+
+	total, err := tx.DepositAddress.Query().Count(ctx)
+	require.NoError(t, err)
+	require.Equal(t, DefaultMaxUnusedDepositAddresses, total)
+
+	// The definition QueryUnusedDepositAddresses applies to the addresses it serves.
+	unused, err := tx.DepositAddress.Query().Where(keyshareBacksNoTreeNode()).Count(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, 0, unused)
+
+	// And GenerateDepositAddress no longer refuses to mint a new address over them.
+	req := &pb.GenerateDepositAddressRequest{
+		SigningPublicKey:  signingPubKey.Serialize(),
+		IdentityPublicKey: identityPubKey.Serialize(),
+		Network:           pb.Network_REGTEST,
+		IsStatic:          new(false),
+	}
+	_, err = handler.GenerateDepositAddress(ctx, config, req)
+	if err != nil {
+		// A failure past the quota is keyshare allocation in this fixture, not the DoS guard.
+		assert.NotContains(t, err.Error(), "unused deposit addresses")
+	}
+}
+
 func TestGenerateStaticDepositAddress(t *testing.T) {
 	ctx, _ := db.NewTestSQLiteContext(t)
 	rng := rand.NewChaCha8([32]byte{})

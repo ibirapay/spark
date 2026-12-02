@@ -36,6 +36,7 @@ import (
 	"github.com/lightsparkdev/spark/so/ent"
 	"github.com/lightsparkdev/spark/so/ent/blockheight"
 	"github.com/lightsparkdev/spark/so/ent/depositaddress"
+	"github.com/lightsparkdev/spark/so/ent/predicate"
 	st "github.com/lightsparkdev/spark/so/ent/schema/schematype"
 	"github.com/lightsparkdev/spark/so/ent/tree"
 	"github.com/lightsparkdev/spark/so/ent/treenode"
@@ -88,6 +89,37 @@ func validateIdentity(ctx context.Context, config *so.Config, identityPublicKey 
 		return keys.Public{}, err
 	}
 	return reqIDPubKey, nil
+}
+
+// keyshareBacksNoTreeNode matches deposit addresses whose signing keyshare is not attached to
+// any tree node - the same notion of "unused" that QueryUnusedDepositAddresses applies to the
+// addresses it hands back.
+//
+// Two flows create deposit_addresses rows: a user minting a deposit address, and the operator's
+// own tree preparation, which registers one address per prepared node (PrepareTreeAddress ->
+// createAddressNodeFromPrepareTreeAddressNode) because every split child output must "pay an
+// owned prepared deposit address" (validateTreeCreationSplitOutputs). A prepared row never gains
+// a tree: its keyshare is attached to the node it was prepared for as soon as that tree is
+// created, so it stays unused by construction.
+//
+// The unused-address quota has to use the same definition of unused as the query that serves
+// addresses. Otherwise the operator's own splitting exhausts a user's budget: GenerateDepositAddress
+// answers ResourceExhausted telling the user to "use an existing address", while
+// QueryUnusedDepositAddresses will not return any of the counted ones. Observed in production on
+// 2026-12-02: 114 node-backed rows against 2 minted ones, over a maximum of 64. The wallet could
+// no longer mint a deposit address, and the only addresses left to hand out were ones that already
+// back a live leaf - a deposit landing there cannot be claimed as a new tree.
+func keyshareBacksNoTreeNode() predicate.DepositAddress {
+	return func(s *sql.Selector) {
+		s.Where(sql.Not(sql.Exists(
+			sql.Select(treenode.FieldID).
+				From(sql.Table(treenode.Table)).
+				Where(sql.ColumnsEQ(
+					s.C(depositaddress.SigningKeyshareColumn),
+					treenode.SigningKeyshareColumn,
+				)),
+		)))
+	}
 }
 
 // GenerateDepositAddress generates a deposit address for the given public key.
@@ -155,7 +187,8 @@ func (o *DepositHandler) generateDepositAddress(ctx context.Context, config *so.
 	}
 
 	// Check if user already has too many unused non-static deposit addresses for this network.
-	// An "unused" address is one that has no tree created yet (no deposit confirmed).
+	// An "unused" address is one that has no tree created yet (no deposit confirmed) and whose
+	// signing keyshare is not already backing a tree node.
 	// This prevents DoS attacks where users repeatedly generate addresses without depositing,
 	// exhausting the available signing keyshares.
 	if !skipRateLimit {
@@ -167,6 +200,7 @@ func (o *DepositHandler) generateDepositAddress(ctx context.Context, config *so.
 				depositaddress.IsStatic(false),
 				depositaddress.NetworkEQ(network),
 				depositaddress.Not(depositaddress.HasTree()),
+				keyshareBacksNoTreeNode(),
 			).
 			Count(ctx)
 		if err != nil {
