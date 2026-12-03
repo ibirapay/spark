@@ -341,6 +341,22 @@ func loadAndValidateDepositAddress(
 		return
 	}
 
+	// A deposit address may carry the key of an existing tree node (split-child addresses are
+	// created that way), and a leaf transfer re-blinds the keyshare it was created with. Either way
+	// the paid output cannot back a new leaf, so reject before signing anything. The claim this
+	// request itself already made is excluded, so retries keep working.
+	if err = ensureDepositAddressClaimable(
+		ctx,
+		db,
+		network,
+		depositAddress,
+		utxoAddress,
+		st.NewTxID(onChainTx.TxHash()),
+		int16(req.GetOnChainUtxo().GetVout()),
+	); err != nil {
+		return
+	}
+
 	// For multi-UTXO deposits, all UTXOs (primary + additional) must be confirmed on-chain.
 	// Each UTXO is verified individually against the Utxo table rather than relying on
 	// depositAddress.AvailabilityConfirmedAt, which only indicates that some UTXO to that

@@ -9,16 +9,17 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/lib/pq"
+	"github.com/lightsparkdev/spark/common"
 	bitcointransaction "github.com/lightsparkdev/spark/common/bitcoin_transaction"
 	"github.com/lightsparkdev/spark/common/btcnetwork"
 	"github.com/lightsparkdev/spark/common/keys"
+	"github.com/lightsparkdev/spark/common/logging"
 	"github.com/lightsparkdev/spark/common/uuids"
 	pb "github.com/lightsparkdev/spark/proto/spark"
 	"github.com/lightsparkdev/spark/so"
 	"github.com/lightsparkdev/spark/so/ent"
 	"github.com/lightsparkdev/spark/so/ent/depositaddress"
 	st "github.com/lightsparkdev/spark/so/ent/schema/schematype"
-	"github.com/lightsparkdev/spark/so/ent/signingkeyshare"
 	"github.com/lightsparkdev/spark/so/ent/treenode"
 	"github.com/lightsparkdev/spark/so/errors"
 	"github.com/lightsparkdev/spark/so/knobs"
@@ -589,6 +590,10 @@ func (h *TreeQueryHandler) QueryUnusedDepositAddresses(ctx context.Context, req 
 		Order(ent.Desc(depositaddress.FieldID)).
 		WithSigningKeyshare()
 
+	// Filter used keyshares in SQL so LIMIT/OFFSET paginate only the unused addresses: the
+	// per-address check that used to run after query.All(ctx) hid rows from later pages.
+	query = query.Where(depositAddressUnusedByLeaf())
+
 	// Validate offset and limit
 	if req.GetLimit() < 0 || req.GetOffset() < 0 {
 		return nil, errors.InvalidArgumentOutOfRange(fmt.Errorf("expect non-negative offset and limit"))
@@ -614,22 +619,28 @@ func (h *TreeQueryHandler) QueryUnusedDepositAddresses(ctx context.Context, req 
 
 	var unusedDepositAddresses []*pb.DepositAddressQueryResult
 	for _, depositAddress := range depositAddresses {
-		treeNodes, err := db.TreeNode.Query().Where(treenode.HasSigningKeyshareWith(signingkeyshare.ID(depositAddress.Edges.SigningKeyshare.ID))).All(ctx)
-		if len(treeNodes) == 0 || ent.IsNotFound(err) {
-			verifyingPublicKey := depositAddress.OwnerSigningPubkey.Add(depositAddress.Edges.SigningKeyshare.PublicKey)
-			if utils.IsBitcoinAddressForNetwork(depositAddress.Address, network) {
-				unusedDepositAddresses = append(unusedDepositAddresses, &pb.DepositAddressQueryResult{
-					DepositAddress:       depositAddress.Address,
-					UserSigningPublicKey: depositAddress.OwnerSigningPubkey.Serialize(),
-					VerifyingPublicKey:   verifyingPublicKey.Serialize(),
-					LeafId:               new(depositAddress.NodeID.String()),
-				})
+		verifyingPublicKey := depositAddress.OwnerSigningPubkey.Add(depositAddress.Edges.SigningKeyshare.PublicKey)
+		if utils.IsBitcoinAddressForNetwork(depositAddress.Address, network) {
+			// An address whose published script no longer matches its current key material
+			// (its keyshare was re-blinded) can never be claimed; do not offer it.
+			derived, err := common.P2TRAddressFromPublicKey(verifyingPublicKey, network)
+			if err != nil || derived != depositAddress.Address {
+				logging.GetLoggerFromContext(ctx).Sugar().Warnf("skipping deposit address %s: script does not match its current signing key", depositAddress.ID)
+				continue
 			}
+			unusedDepositAddresses = append(unusedDepositAddresses, &pb.DepositAddressQueryResult{
+				DepositAddress:       depositAddress.Address,
+				UserSigningPublicKey: depositAddress.OwnerSigningPubkey.Serialize(),
+				VerifyingPublicKey:   verifyingPublicKey.Serialize(),
+				LeafId:               new(depositAddress.NodeID.String()),
+			})
 		}
 	}
 
 	nextOffset := -1
-	if usePagination && len(unusedDepositAddresses) == limit {
+	// Pagination follows the query, not the rows this handler kept: a short page still has a next
+	// one as long as the filtered query returned a full page.
+	if usePagination && len(depositAddresses) == limit {
 		nextOffset = offset + limit
 	}
 

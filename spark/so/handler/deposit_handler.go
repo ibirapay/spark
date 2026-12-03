@@ -36,7 +36,9 @@ import (
 	"github.com/lightsparkdev/spark/so/ent"
 	"github.com/lightsparkdev/spark/so/ent/blockheight"
 	"github.com/lightsparkdev/spark/so/ent/depositaddress"
+	"github.com/lightsparkdev/spark/so/ent/predicate"
 	st "github.com/lightsparkdev/spark/so/ent/schema/schematype"
+	"github.com/lightsparkdev/spark/so/ent/signingkeyshare"
 	"github.com/lightsparkdev/spark/so/ent/tree"
 	"github.com/lightsparkdev/spark/so/ent/treenode"
 	entutxo "github.com/lightsparkdev/spark/so/ent/utxo"
@@ -91,6 +93,20 @@ func validateIdentity(ctx context.Context, config *so.Config, identityPublicKey 
 }
 
 // GenerateDepositAddress generates a deposit address for the given public key.
+// depositAddressUnusedByLeaf excludes deposit addresses whose signing keyshare is already the signing
+// key of a tree node. Two places have to agree on what "used" means: the listing that offers addresses
+// to clients, and the quota that refuses to create another one. Counting rows the listing would never
+// offer makes an identity run out of addresses while having nothing claimable.
+func depositAddressUnusedByLeaf() predicate.DepositAddress {
+	return func(s *sql.Selector) {
+		s.Where(sql.Not(sql.Exists(
+			sql.Select(treenode.SigningKeyshareColumn).
+				From(sql.Table(treenode.Table)).
+				Where(sql.ColumnsEQ(treenode.SigningKeyshareColumn, s.C(depositaddress.SigningKeyshareColumn))),
+		)))
+	}
+}
+
 // The address string is generated using provided network field in the request.
 func (o *DepositHandler) GenerateDepositAddress(ctx context.Context, config *so.Config, req *pb.GenerateDepositAddressRequest) (*pb.GenerateDepositAddressResponse, error) {
 	return o.generateDepositAddress(ctx, config, req, false)
@@ -167,6 +183,9 @@ func (o *DepositHandler) generateDepositAddress(ctx context.Context, config *so.
 				depositaddress.IsStatic(false),
 				depositaddress.NetworkEQ(network),
 				depositaddress.Not(depositaddress.HasTree()),
+				// An address a leaf already signs with can never be claimed, so it must not
+				// occupy the quota either: it is not an address this user has.
+				depositAddressUnusedByLeaf(),
 			).
 			Count(ctx)
 		if err != nil {
@@ -880,6 +899,114 @@ func findPendingDepositRoot(
 	return root, nil
 }
 
+// ensureDepositAddressClaimable rejects a claim that would put a second UTXO behind one key.
+//
+// A deposit tree is rooted at p2tr(operator keyshare + owner signing key), and the keyshare row is
+// rewritten in place when a leaf is transferred. Two things can then be true of the address a client
+// paid: its key material no longer reproduces the address, or the address already roots a tree whose
+// node signs with that keyshare (split-child deposit addresses arrive exactly like that). Either way
+// the paid output cannot back a new leaf, and a tree built on it would carry Spark value nothing can
+// co-sign. A replay of the claim the existing tree already made is not a problem and is reported as
+// such.
+func ensureDepositAddressClaimable(
+	ctx context.Context,
+	db *ent.Client,
+	network btcnetwork.Network,
+	depositAddress *ent.DepositAddress,
+	utxoAddress string,
+	baseTxid st.TxID,
+	vout int16,
+) error {
+	keyshare := depositAddress.Edges.SigningKeyshare
+	if keyshare == nil {
+		return errors.InternalDatabaseMissingEdge(fmt.Errorf("deposit address %s has no signing keyshare", utxoAddress))
+	}
+
+	derivedAddress, err := common.P2TRAddressFromPublicKey(depositAddress.OwnerSigningPubkey.Add(keyshare.PublicKey), network)
+	if err != nil {
+		return err
+	}
+	if derivedAddress != utxoAddress {
+		return depositClaimConflict(ctx, db, depositAddress, baseTxid, vout, utxoAddress,
+			"does not match its current signing key material")
+	}
+
+	shared, err := db.TreeNode.Query().
+		Where(treenode.HasSigningKeyshareWith(signingkeyshare.ID(keyshare.ID))).
+		Where(treenode.Not(treenode.HasTreeWith(tree.BaseTxid(baseTxid), tree.Vout(vout)))).
+		Exist(ctx)
+	if err != nil {
+		return errors.InternalDatabaseReadError(fmt.Errorf("failed to query for tree nodes sharing the signing keyshare: %w", err))
+	}
+	if shared {
+		return depositClaimConflict(ctx, db, depositAddress, baseTxid, vout, utxoAddress,
+			"already has a leaf signing with this key")
+	}
+	return nil
+}
+
+// depositClaimConflict phrases the same conflict two ways: the caller is repeating a claim the
+// existing tree already made (AlreadyExists), or it paid a second output to an address that is
+// rooted elsewhere and that output backs nothing (FailedPrecondition).
+func depositClaimConflict(
+	ctx context.Context,
+	db *ent.Client,
+	depositAddress *ent.DepositAddress,
+	baseTxid st.TxID,
+	vout int16,
+	utxoAddress string,
+	reason string,
+) error {
+	claimed, err := existingDepositTreeClaimsOutpoint(ctx, db, depositAddress, baseTxid, vout)
+	if err != nil {
+		return err
+	}
+	if claimed {
+		return errors.AlreadyExistsDuplicateOperation(fmt.Errorf(
+			"deposit address %s already roots a tree spending this UTXO", utxoAddress))
+	}
+	return errors.FailedPreconditionInvalidState(fmt.Errorf(
+		"deposit address %s %s; this UTXO backs no leaf", utxoAddress, reason))
+}
+
+// existingDepositTreeClaimsOutpoint reports whether the tree at this deposit address already spends
+// the outpoint the caller is claiming. The tree's own outpoint covers the single case; a multi-UTXO
+// claim also spends extra outputs that are not recorded on the tree, so the root transaction is read.
+func existingDepositTreeClaimsOutpoint(
+	ctx context.Context,
+	db *ent.Client,
+	depositAddress *ent.DepositAddress,
+	baseTxid st.TxID,
+	vout int16,
+) (bool, error) {
+	existingTree := depositAddress.Edges.Tree
+	if existingTree == nil {
+		return false, nil
+	}
+	if existingTree.BaseTxid == baseTxid && existingTree.Vout == vout {
+		return true, nil
+	}
+	roots, err := db.TreeNode.Query().
+		Where(treenode.HasTreeWith(tree.ID(existingTree.ID))).
+		Where(treenode.Not(treenode.HasParent())).
+		All(ctx)
+	if err != nil {
+		return false, errors.InternalDatabaseReadError(fmt.Errorf("failed to query the root of the tree at deposit address %s: %w", depositAddress.Address, err))
+	}
+	for _, root := range roots {
+		rootTx, err := common.TxFromRawTxBytes(root.RawTx)
+		if err != nil {
+			return false, errors.InternalDatabaseReadError(fmt.Errorf("failed to parse the root tx of the tree at deposit address %s: %w", depositAddress.Address, err))
+		}
+		for _, txIn := range rootTx.TxIn {
+			if txIn.PreviousOutPoint.Hash == baseTxid.Hash() && int16(txIn.PreviousOutPoint.Index) == vout {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
 // StartDepositTreeCreation verifies the on chain utxo, and then verifies and signs the offchain root and refund transactions.
 func (o *DepositHandler) StartDepositTreeCreation(ctx context.Context, config *so.Config, req *pb.StartDepositTreeCreationRequest) (*pb.StartDepositTreeCreationResponse, error) {
 	ctx, span := tracer.Start(ctx, "DepositHandler.StartDepositTreeCreation")
@@ -935,7 +1062,7 @@ func (o *DepositHandler) StartDepositTreeCreation(ctx context.Context, config *s
 		return nil, fmt.Errorf("failed to get or create current tx for request: %w", err)
 	}
 
-	depositAddress, err := db.DepositAddress.Query().Where(depositaddress.Address(utxoAddress)).Where(depositaddress.IsStatic(false)).WithTree().ForUpdate().Only(ctx)
+	depositAddress, err := db.DepositAddress.Query().Where(depositaddress.Address(utxoAddress)).Where(depositaddress.IsStatic(false)).WithTree().WithSigningKeyshare().ForUpdate().Only(ctx)
 	if err != nil {
 		if ent.IsNotFound(err) {
 			err = errors.NotFoundMissingEntity(fmt.Errorf("the requested deposit address could not be found for address: %s", utxoAddress))
@@ -958,6 +1085,20 @@ func (o *DepositHandler) StartDepositTreeCreation(ctx context.Context, config *s
 	}
 	if !depositAddress.OwnerSigningPubkey.Equals(rootSigningPubKey) || !depositAddress.OwnerSigningPubkey.Equals(refundSigningPubKey) {
 		return nil, fmt.Errorf("unexpected signing public key")
+	}
+
+	// A deposit tree can only be rooted at p2tr(current keyshare + owner signing key), and only one
+	// leaf may sign with a given keyshare. Check that before producing any signature.
+	if err := ensureDepositAddressClaimable(
+		ctx,
+		db,
+		network,
+		depositAddress,
+		utxoAddress,
+		st.NewTxID(onChainTx.TxHash()),
+		int16(req.GetOnChainUtxo().GetVout()),
+	); err != nil {
+		return nil, err
 	}
 
 	txConfirmed, err := isDepositUtxoAvailableForTreeCreation(
